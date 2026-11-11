@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "kkai",
+  "productName": "WebAI",
   "version": "0.1.0",
-  "identifier": "com.hailen.kkai",
+  "identifier": "com.hailen.webai",
   "build": {
     "beforeDevCommand": "yarn dev",
     "devUrl": "http://localhost:2600",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "kkai",
+        "title": "WebAI",
         "width": 1440,
         "height": 900,
         "minWidth": 900,

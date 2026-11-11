@@ -21,7 +21,11 @@
     </div>
     <div ref="containerRef" class="panes" :class="{ 'is-resizing': resizing }">
       <template v-for="item in siteList" :key="item.id">
-        <div class="ai-pane" :class="{ 'is-hidden': !item.visible }" :style="{ width: item.visible ? `${item.width}%` : '0%' }">
+        <div
+          class="ai-pane"
+          :class="{ 'is-hidden': !item.visible, 'has-handle': item.visible && hasNext(item) }"
+          :style="{ width: item.visible ? `${item.width}%` : '0%' }"
+        >
           <el-dropdown trigger="contextmenu" @command="openEditDialog(item)" @visible-change="onPopperToggle">
             <div class="ai-pane__header" title="右键可编辑标题和地址">
               <span class="ai-pane__dot" :style="{ background: item.color }"></span>
@@ -127,7 +131,7 @@ interface SiteFillConfig {
   sendButtonSelectors?: string[];
 }
 
-const STORAGE_KEY = "kkai-webai-sites";
+const STORAGE_KEY = "webai-sites";
 
 /** 默认站点列表（本地无缓存时使用） */
 const DEFAULT_SITES: SiteRecord[] = [
@@ -343,6 +347,11 @@ function startResize(e: MouseEvent, left: SiteRecord) {
   activeDragId.value = left.id;
 
   const onMove = (ev: MouseEvent) => {
+    // 鼠标键已松开（mouseup 被相邻栏的原生 webview 吞时的兜底，否则拖拽状态会卡死）
+    if (ev.buttons === 0) {
+      onUp();
+      return;
+    }
     const delta = ((ev.clientX - startX) / totalWidth) * 100;
     const nextLeft = Math.min(Math.max(startLeft + delta, minPercent), pairTotal - minPercent);
     left.width = nextLeft;
@@ -353,6 +362,7 @@ function startResize(e: MouseEvent, left: SiteRecord) {
     activeDragId.value = "";
     document.removeEventListener("mousemove", onMove);
     document.removeEventListener("mouseup", onUp);
+    window.removeEventListener("blur", onUp);
     stopResize = null;
     saveSites();
   };
@@ -360,6 +370,8 @@ function startResize(e: MouseEvent, left: SiteRecord) {
 
   document.addEventListener("mousemove", onMove);
   document.addEventListener("mouseup", onUp);
+  // 切换窗口 / 失焦时同样结束拖拽
+  window.addEventListener("blur", onUp);
 }
 
 /** 拖拽期间原生 webview 必须先隐藏，否则鼠标事件会被它抢走 */
@@ -415,9 +427,11 @@ function buildFillAndSendScript(config: SiteFillConfig, text: string): string {
       let hits = [];
       try { hits = Array.from(document.querySelectorAll(sel)); } catch (err) { continue; }
       for (const hit of hits) {
-        const editable = hit.matches("textarea, input, [contenteditable='true']")
+        const own = hit.matches("textarea, input, [contenteditable='true']")
           ? hit
           : hit.querySelector("textarea, input, [contenteditable='true']");
+        // Slate 等编辑器把 contenteditable 放在外层容器上，命中内层节点时要上溯到可编辑根
+        const editable = own || hit.closest("[contenteditable='true']");
         if (editable && isVisible(editable)) return { el: editable, via: sel };
       }
     }
@@ -447,34 +461,105 @@ function buildFillAndSendScript(config: SiteFillConfig, text: string): string {
 
   const el = found.el;
   window.__webAIEl = el;
+  /** 富文本编辑器（Slate / ProseMirror / Lexical 等 contenteditable）走框架输入管线 */
+  const rich = el.isContentEditable;
+  /** 原始文本：用来判断我们写入的内容是否存在 */
+  const rawText = () => ((rich ? el.textContent : el.value) || "");
+  const filled = () => rawText().includes(TEXT);
+  /** 有效内容：富文本要排除 placeholder 层，否则永远判非空 */
+  const valueText = () => {
+    if (!rich) return (el.value || "").trim();
+    const clone = el.cloneNode(true);
+    clone.querySelectorAll("[data-slate-placeholder], [data-placeholder], [data-slate-zero-width]").forEach((node) => node.remove());
+    return (clone.textContent || "").trim();
+  };
+
+  /** 编辑区全选：表单控件用 select()，富文本用 selectAll 命令（保留在框架的编辑管线内） */
+  const selectAllInside = () => {
+    if (!rich) {
+      el.select();
+      return;
+    }
+    try { document.execCommand("selectAll", false, null); } catch (err) { /* ignore */ }
+  };
+
+  /**
+   * 把光标落到编辑区末尾（仅富文本）。
+   * 富文本必须落在框架自己的文本节点上（Slate 是 [data-slate-node="text"] 的叶子，空编辑器是长度 0 的文本节点）；
+   * 若像以前那样把选区盖住整个编辑器内容再 insertText，会直接改掉框架内部结构，
+   * 于是出现“文字叠在占位符上”且发送按钮不解除禁用的现象。
+   */
+  const placeCaretAtEnd = () => {
+    if (!rich) return; // 表单控件保留上一步 select() 的整段选区，insertText 会整体替换
+    const selection = window.getSelection();
+    if (!selection) return;
+    const range = document.createRange();
+    let target = null;
+    const leaves = el.querySelectorAll("[data-slate-node='text'], [data-slate-leaf], [data-lexical-text='true']");
+    for (const leaf of leaves) {
+      for (const child of leaf.childNodes) {
+        if (child.nodeType === 3) target = child;
+      }
+    }
+    if (!target) {
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      let node;
+      while ((node = walker.nextNode())) target = node;
+    }
+    if (target) {
+      range.setStart(target, (target.nodeValue || "").length);
+      range.collapse(true);
+    } else {
+      range.selectNodeContents(el);
+      range.collapse(false);
+    }
+    selection.removeAllRanges();
+    selection.addRange(range);
+  };
+
+  /** 以 paste 事件写入：Slate / ProseMirror / Quill 都实现了 paste 处理，最贴近真实输入 */
+  const pasteText = () => {
+    try {
+      const data = new DataTransfer();
+      data.setData("text/plain", TEXT);
+      el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true, composed: true }));
+      return true;
+    } catch (err) {
+      return false;
+    }
+  };
+
   el.focus();
 
-  // 2. 清空旧草稿：整段选中后插入的文字会直接替换（TEXTAREA / INPUT 用 select）
-  try {
-    if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
-      el.select();
-    } else {
-      const range = document.createRange();
-      range.selectNodeContents(el);
-      const selection = window.getSelection();
-      selection.removeAllRanges();
-      selection.addRange(range);
+  // 2. 清空旧草稿：富文本用「全选 + delete」走浏览器编辑管线，框架能同步内部模型
+  if (valueText()) {
+    selectAllInside();
+    if (rich) {
+      try { document.execCommand("delete", false, null); } catch (err) { /* ignore */ }
     }
-  } catch (err) { /* 选区设置失败不影响后续插入 */ }
+    await sleep(80);
+  }
 
-  // 3. 写入文字：execCommand → beforeinput 合成事件 → 原生 setter + input 事件
-  const readBack = () => (el.isContentEditable ? el.textContent : el.value) || "";
-  const filled = () => readBack().includes(TEXT);
-
+  // 3. 写入文字：光标落到末尾 → paste 事件 → 光标处 insertText → beforeinput → 原生 setter（仅表单控件）
   if (!filled()) {
-    try { document.execCommand("insertText", false, TEXT); } catch (err) { /* 部分页面禁用 execCommand */ }
+    placeCaretAtEnd();
+    await sleep(60); // 等框架同步 selectionchange
+    if (rich) {
+      pasteText();
+      await sleep(150);
+    }
   }
   if (!filled()) {
-    if (el.isContentEditable) {
-      // 富文本框架（Slate / ProseMirror 等）监听 beforeinput
+    placeCaretAtEnd();
+    try { document.execCommand("insertText", false, TEXT); } catch (err) { /* 部分页面禁用 execCommand */ }
+    await sleep(80);
+  }
+  if (!filled()) {
+    if (rich) {
+      // 框架监听 beforeinput（如 Lexical / 自实现编辑器）
       el.dispatchEvent(new InputEvent("beforeinput", { inputType: "insertText", data: TEXT, bubbles: true, cancelable: true, composed: true }));
       el.dispatchEvent(new InputEvent("input", { inputType: "insertText", data: TEXT, bubbles: true, composed: true }));
-    } else {
+    } else if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
       // React/Vue 受控组件：直接赋 value 会被框架回滚，必须用原生 setter + input 事件
       const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
       Object.getOwnPropertyDescriptor(proto, "value").set.call(el, TEXT);
@@ -622,7 +707,6 @@ async function onEnter(e?: KeyboardEvent) {
   &__sites {
     display: flex;
     flex-wrap: wrap;
-    gap: 8px;
     align-items: center;
     justify-content: flex-end;
   }
@@ -645,8 +729,23 @@ async function onEnter(e?: KeyboardEvent) {
   display: flex;
   flex: none;
   flex-direction: column;
+  box-sizing: border-box;
   min-width: 0;
   transition: width 0.2s ease;
+
+  /**
+   * 有分隔条的栏在右侧留出 10px 纯 DOM 拖拽带。
+   * 原生子 webview 是独立窗口、永远浮在 DOM 之上（z-index 无效），
+   * 分隔条只要有任意部分与 webview 矩形重叠，鼠标按下就会被告给 webview，拖拽起不来。
+   */
+  &.has-handle {
+    padding-right: 10px;
+
+    /** 栏头底色撑到栏边缘，拖拽带只做交互区，不露白缝 */
+    > :deep(.el-dropdown) {
+      margin-right: -10px;
+    }
+  }
 
   /** 隐藏态：宽度置 0 但保留渲染（不销毁 webview），恢复显示时状态不丢失 */
   &.is-hidden {
@@ -690,12 +789,14 @@ async function onEnter(e?: KeyboardEvent) {
 .resize-handle {
   position: absolute;
   top: 0;
-  right: -3px;
+  right: 0;
   bottom: 0;
   z-index: 10;
-  width: 6px;
+  /** 宽度与 .ai-pane.has-handle 的 padding-right 一致，完全落在 DOM 空白带上 */
+  width: 10px;
   cursor: col-resize;
   user-select: none;
+  background: transparent;
 
   &::after {
     position: absolute;
