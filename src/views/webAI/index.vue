@@ -3,19 +3,27 @@
     <div class="toolbar">
       <el-button type="success" size="small" :icon="Plus" @click="openAddDialog">新增</el-button>
       <div class="toolbar__filter">
-        <span class="toolbar__label">AI列表</span>
         <div class="toolbar__sites">
-          <el-button
-            v-for="item in siteList"
-            :key="item.id"
-            type="primary"
-            size="small"
-            round
-            :plain="!item.visible"
-            @click="toggleSite(item)"
-          >
+          <el-button v-for="item in listedSites" :key="item.id" type="primary" size="small" round :plain="!item.visible" @click="toggleSite(item)">
             {{ item.title }}
           </el-button>
+        </div>
+        <!-- 下拉多选：勾选的站点才出现在左侧按钮区，未勾选的不显示栏位、也不创建 webview -->
+        <div class="toolbar__select">
+          <el-select
+            v-model="listedIds"
+            multiple
+            collapse-tags
+            collapse-tags-tooltip
+            :max-collapse-tags="2"
+            placeholder="选择 AI"
+            @visible-change="onPopperToggle"
+          >
+            <el-option v-for="item in siteList" :key="item.id" :label="item.title" :value="item.id" />
+          </el-select>
+          <el-icon size="18" color="#999" title="清理本地缓存" @click="clearCache">
+            <DeleteFilled />
+          </el-icon>
         </div>
       </div>
     </div>
@@ -37,7 +45,8 @@
               </el-dropdown-menu>
             </template>
           </el-dropdown>
-          <Webview :ref="(el) => setWebviewRef(el, item.id)" :src="item.src" :useragent="weixinUserAgent" />
+          <!-- 未点亮过的站点不创建原生 webview：预置站点几十个，全部创建会吃满内存 -->
+          <Webview v-if="item.activated" :ref="(el) => setWebviewRef(el, item.id)" :src="item.src" :useragent="weixinUserAgent" />
           <div
             v-if="item.visible && hasNext(item)"
             class="resize-handle"
@@ -50,7 +59,7 @@
       <div v-if="resizing" class="resize-mask"></div>
     </div>
     <div class="composer">
-      <div class="composer__tip">输入后按回车同时发送到全部 {{ siteList.length }} 个 AI 页面，Shift + Enter 换行</div>
+      <div class="composer__tip">输入后按回车同时发送到已点亮的 {{ activatedSites.length }} 个 AI 页面，Shift + Enter 换行</div>
       <div class="composer__row">
         <el-input
           ref="inputRef"
@@ -67,7 +76,14 @@
       </div>
     </div>
 
-    <el-dialog v-model="siteDialog.visible" :title="siteDialog.mode === 'add' ? '新增 AI 页面' : '编辑标题和地址'" width="460px" append-to-body @open="suspendPanes" @closed="resumePanes">
+    <el-dialog
+      v-model="siteDialog.visible"
+      :title="siteDialog.mode === 'add' ? '新增 AI 页面' : '编辑标题和地址'"
+      width="460px"
+      append-to-body
+      @open="suspendPanes"
+      @closed="resumePanes"
+    >
       <el-form label-width="56px" @submit.prevent>
         <el-form-item label="标题">
           <el-input v-model="siteDialog.title" maxlength="20" clearable placeholder="如：DeepSeek" @keyup.enter="confirmDialog"></el-input>
@@ -86,7 +102,7 @@
 
 <script lang="ts" setup>
 import { computed, onBeforeUnmount, ref, watch } from "vue";
-import { EditPen, Plus, Position } from "@element-plus/icons-vue";
+import { EditPen, Plus, Position, DeleteFilled } from "@element-plus/icons-vue";
 import Webview from "../../components/TauriWebview/index.vue";
 import { weixinUserAgent } from "../../config/constant";
 import { message } from "../../utils/message";
@@ -117,8 +133,12 @@ interface SiteRecord {
   src: string;
   /** 标题前小圆点颜色（仅用于区分站点） */
   color: string;
+  /** 是否出现在顶部 AI 列表按钮区（由下拉框勾选决定） */
+  listed: boolean;
   /** 是否显示：隐藏时宽度置 0 但保留渲染（不销毁 webview） */
   visible: boolean;
+  /** 是否已点亮过：未点亮不创建 webview，避免预置站点开机即全部加载 */
+  activated: boolean;
   /** 栏宽（%），隐藏时保留数值便于恢复 */
   width: number;
 }
@@ -131,15 +151,85 @@ interface SiteFillConfig {
   sendButtonSelectors?: string[];
 }
 
-const STORAGE_KEY = "webai-sites";
+/** 本地缓存键：预置站点扩容后升版，避免旧缓存覆盖新的默认列表 */
+const STORAGE_KEY = "webai-sites-v2";
 
-/** 默认站点列表（本地无缓存时使用） */
+/** 预置站点的默认状态：不进按钮区、不显示、不点亮，仅作为下拉框候选 */
+function seed(id: string, title: string, src: string, color: string): SiteRecord {
+  return { id, title, src, color, listed: false, visible: false, activated: false, width: 0 };
+}
+
+/** 默认站点列表（本地无缓存时使用）：前 5 个默认进按钮区并分栏，其余按知名度降序作为下拉候选 */
 const DEFAULT_SITES: SiteRecord[] = [
-  { id: "deepseek", title: "DeepSeek", src: "https://chat.deepseek.com/", color: "#4d6bfe", visible: true, width: 20 },
-  { id: "qianwen", title: "通义千问", src: "https://www.qianwen.com/chat", color: "#615ced", visible: true, width: 20 },
-  { id: "wenxin", title: "文心一言", src: "https://wenxin.baidu.com/", color: "#2932e1", visible: true, width: 20 },
-  { id: "chatglm", title: "智谱清言", src: "https://chatglm.cn/main/alltoolsdetail?lang=zh", color: "#3859ff", visible: true, width: 20 },
-  { id: "doubao", title: "豆包", src: "https://www.doubao.com/chat/", color: "#3b7cff", visible: true, width: 20 }
+  { id: "deepseek", title: "DeepSeek", src: "https://chat.deepseek.com/", color: "#4d6bfe", listed: true, visible: true, activated: true, width: 20 },
+  { id: "qianwen", title: "通义千问", src: "https://www.qianwen.com/chat", color: "#615ced", listed: true, visible: true, activated: true, width: 20 },
+  { id: "wenxin", title: "文心一言", src: "https://wenxin.baidu.com/", color: "#2932e1", listed: true, visible: true, activated: true, width: 20 },
+  {
+    id: "chatglm",
+    title: "智谱清言",
+    src: "https://chatglm.cn/main/alltoolsdetail?lang=zh",
+    color: "#3859ff",
+    listed: true,
+    visible: true,
+    activated: true,
+    width: 20,
+  },
+  { id: "doubao", title: "豆包", src: "https://www.doubao.com/chat/", color: "#3b7cff", listed: true, visible: true, activated: true, width: 20 },
+  seed("chatgpt", "ChatGPT", "https://chatgpt.com/?temporary-chat=true", "#4d6bfe"),
+  seed("claude", "Claude", "https://claude.ai/new", "#615ced"),
+  seed("gemini", "Gemini", "https://gemini.google.com/app", "#2932e1"),
+  seed("grok", "Grok", "https://grok.com/", "#f56c6c"),
+  seed("copilot", "Microsoft Copilot", "https://copilot.microsoft.com/", "#00b96b"),
+  seed("metaai", "Meta AI", "https://www.meta.ai/", "#4d6bfe"),
+  seed("kimi", "Kimi", "https://www.kimi.com/", "#3859ff"),
+  seed("yuanbao", "腾讯元宝", "https://yuanbao.tencent.com/", "#3b7cff"),
+  seed("xinghuo", "讯飞星火", "https://xinghuo.xfyun.cn/", "#e6a23c"),
+  seed("perplexity", "Perplexity", "https://www.perplexity.ai/", "#9c27b0"),
+  seed("hailuo", "海螺 AI", "https://hailuoai.com/", "#009688"),
+  seed("lechat", "Le Chat", "https://chat.mistral.ai/chat", "#615ced"),
+  seed("poe", "Poe", "https://poe.com/", "#2932e1"),
+  seed("tiangong", "天工 AI", "https://www.tiangong.cn/", "#3859ff"),
+  seed("qwenchat", "Qwen Chat", "https://chat.qwen.ai/", "#3b7cff"),
+  seed("nami", "纳米 AI 搜索", "https://www.n.cn/", "#00b96b"),
+  seed("metaso", "秘塔 AI 搜索", "https://metaso.cn/", "#f56c6c"),
+  seed("yuewen", "跃问", "https://yuewen.cn/", "#e6a23c"),
+  seed("baixiaoying", "百小应", "https://ying.baichuan-ai.com/", "#9c27b0"),
+  seed("sensenova", "商量 SenseChat", "https://chat.sensetime.com/", "#009688"),
+  seed("hunyuan", "腾讯混元", "https://hunyuan.tencent.com/", "#4d6bfe"),
+  seed("zai", "Z.ai", "https://chat.z.ai/", "#615ced"),
+  seed("xiaoyi", "小艺", "https://xiaoyi.huawei.com/", "#2932e1"),
+  seed("zhida", "知乎直答", "https://zhida.zhihu.com/", "#3859ff"),
+  seed("monica", "Monica", "https://monica.im/", "#3b7cff"),
+  seed("huggingchat", "HuggingChat", "https://huggingface.co/chat/", "#00b96b"),
+  seed("openrouter", "OpenRouter", "https://openrouter.ai/chat", "#f56c6c"),
+  seed("groq", "Groq Chat", "https://chat.groq.com/", "#e6a23c"),
+  seed("coral", "Cohere Coral", "https://coral.cohere.com/", "#9c27b0"),
+  seed("reka", "Reka Chat", "https://chat.reka.ai/", "#009688"),
+  seed("pi", "Pi", "https://pi.ai/talk", "#4d6bfe"),
+  seed("characterai", "Character.AI", "https://character.ai/", "#615ced"),
+  seed("youcom", "You.com", "https://you.com/", "#2932e1"),
+  seed("phind", "Phind", "https://www.phind.com/", "#3859ff"),
+  seed("duckai", "Duck.ai", "https://duck.ai/", "#3b7cff"),
+  seed("notebooklm", "NotebookLM", "https://notebooklm.google.com/", "#00b96b"),
+  seed("genspark", "Genspark", "https://www.genspark.ai/", "#f56c6c"),
+  seed("felo", "Felo", "https://felo.ai/", "#e6a23c"),
+  seed("coze", "扣子 Coze", "https://www.coze.cn/", "#9c27b0"),
+  seed("jimeng", "即梦", "https://jimeng.jianying.com/", "#009688"),
+  seed("kling", "可灵", "https://klingai.kuaishou.com/", "#4d6bfe"),
+  seed("wanxiang", "通义万相", "https://tongyi.aliyun.com/wanxiang/", "#615ced"),
+  seed("yige", "文心一格", "https://yige.baidu.com/", "#2932e1"),
+  seed("vidu", "Vidu", "https://www.vidu.cn/", "#3859ff"),
+  seed("hailuovideo", "海螺视频", "https://hailuoai.video/", "#3b7cff"),
+  seed("pixverse", "PixVerse", "https://app.pixverse.ai/", "#00b96b"),
+  seed("midjourney", "Midjourney", "https://www.midjourney.com/", "#f56c6c"),
+  seed("leonardo", "Leonardo", "https://app.leonardo.ai/", "#e6a23c"),
+  seed("ideogram", "Ideogram", "https://ideogram.ai/", "#9c27b0"),
+  seed("krea", "Krea", "https://www.krea.ai/", "#009688"),
+  seed("runway", "Runway", "https://app.runwayml.com/", "#4d6bfe"),
+  seed("luma", "Luma", "https://lumalabs.ai/dream-machine", "#615ced"),
+  seed("sora", "Sora", "https://sora.chatgpt.com/", "#2932e1"),
+  seed("suno", "Suno", "https://suno.com/", "#3859ff"),
+  seed("udio", "Udio", "https://www.udio.com/", "#3b7cff"),
 ];
 
 /** 从本地存储读取站点列表；无缓存或解析失败时退回默认列表 */
@@ -151,14 +241,22 @@ function loadSites(): SiteRecord[] {
       if (Array.isArray(parsed) && parsed.length) {
         return parsed
           .filter((it) => it && typeof it.title === "string" && typeof it.src === "string")
-          .map((it, index) => ({
-            id: String(it.id || `site-${index}`),
-            title: it.title,
-            src: it.src,
-            color: typeof it.color === "string" ? it.color : PALETTE[index % PALETTE.length],
-            visible: it.visible !== false,
-            width: typeof it.width === "number" && it.width > 0 ? it.width : 0
-          }));
+          .map((it, index) => {
+            // 旧缓存没有 listed 时按“是否显示”初始化，保证迁移后按钮区与栏位一致
+            const listed = typeof it.listed === "boolean" ? it.listed : it.visible !== false;
+            return {
+              id: String(it.id || `site-${index}`),
+              title: it.title,
+              src: it.src,
+              color: typeof it.color === "string" ? it.color : PALETTE[index % PALETTE.length],
+              listed,
+              // 不在按钮区的站点没有入口控制栏位，一律不显示，避免出现撤不掉的栏
+              visible: listed && it.visible !== false,
+              // 旧缓存没有该字段时按 true 处理，保持“已存在即创建”的原行为
+              activated: it.activated !== false,
+              width: typeof it.width === "number" && it.width > 0 ? it.width : 0,
+            };
+          });
       }
     }
   } catch {
@@ -172,9 +270,37 @@ const siteList = ref<SiteRecord[]>(loadSites());
 /** 可见站点（顶部按钮的选中项 = 显示项） */
 const visibleSites = computed(() => siteList.value.filter((item) => item.visible));
 
+/** 已点亮（已创建 webview）的站点：公共输入框只向它们发送 */
+const activatedSites = computed(() => siteList.value.filter((item) => item.activated));
+
+/** 顶部按钮区的站点（下拉框勾选的项） */
+const listedSites = computed(() => siteList.value.filter((item) => item.listed));
+
+/** 下拉框双向绑定：勾选即进按钮区，取消即移出并收起栏位 */
+const listedIds = computed({
+  get: () => listedSites.value.map((item) => item.id),
+  set: (ids: string[]) => applyListed(ids),
+});
+
+/** 同步下拉框勾选结果到站点数据 */
+function applyListed(ids: string[]) {
+  const picked = new Set(ids);
+  siteList.value.forEach((item) => {
+    const listed = picked.has(item.id);
+    if (item.listed === listed) return;
+    item.listed = listed;
+    // 移出按钮区后没有入口再控制该栏，直接收起（保留 activated，页面与登录态不丢）
+    if (!listed) item.visible = false;
+  });
+  rebalance();
+  saveSites();
+}
+
 /** 点击站点按钮切换显示 / 隐藏 */
 function toggleSite(item: SiteRecord) {
   item.visible = !item.visible;
+  // 首次点亮才创建 webview，之后隐藏也不销毁，保留页面与登录态
+  if (item.visible) item.activated = true;
   rebalance();
   saveSites();
 }
@@ -203,13 +329,18 @@ function rebalance() {
   visible.forEach((item) => (item.width = (item.width / sum) * 100));
 }
 
-/** 站点列表持久化到本地存储 */
+/** 站点列表持久化：整体序列化，新增字段无需再逐项同步 */
 function saveSites() {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(siteList.value.map(({ id, title, src, color, visible, width }) => ({ id, title, src, color, visible, width }))));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(siteList.value));
   } catch {
     /* 写入失败不影响使用 */
   }
+}
+
+/** 清理本地缓存并刷新页面 */
+function clearCache() {
+  localStorage.removeItem(STORAGE_KEY);
 }
 
 // ==================== 新增 / 编辑弹窗 ====================
@@ -219,7 +350,7 @@ const siteDialog = ref({
   mode: "add" as "add" | "edit",
   id: "",
   title: "",
-  src: ""
+  src: "",
 });
 
 const dialogValid = computed(() => !!siteDialog.value.title.trim() && /^https?:\/\/.+/i.test(siteDialog.value.src.trim()));
@@ -247,7 +378,16 @@ function confirmDialog() {
   const src = siteDialog.value.src.trim();
   if (siteDialog.value.mode === "add") {
     // 新增站点默认显示，宽度为 0 由 rebalance 按剩余栏均分
-    siteList.value.push({ id: genId(), title, src, color: PALETTE[siteList.value.length % PALETTE.length], visible: true, width: 0 });
+    siteList.value.push({
+      id: genId(),
+      title,
+      src,
+      color: PALETTE[siteList.value.length % PALETTE.length],
+      listed: true,
+      visible: true,
+      activated: true,
+      width: 0,
+    });
     rebalance();
   } else {
     const target = siteList.value.find((item) => item.id === siteDialog.value.id);
@@ -281,9 +421,13 @@ function resolveSiteConfig(src: string): SiteFillConfig {
   if (/qianwen\.com/i.test(src)) {
     // 已实测：千问输入框是 Slate.js 富文本编辑器（contenteditable div），页面上没有 textarea
     return {
-      selectors: ["div[data-slate-editor='true'][data-slate-node='value']", "div[data-slate-editor='true']", "[data-testid='chat-input-content-measure'] [role='textbox']"],
+      selectors: [
+        "div[data-slate-editor='true'][data-slate-node='value']",
+        "div[data-slate-editor='true']",
+        "[data-testid='chat-input-content-measure'] [role='textbox']",
+      ],
       // 已实测的发送按钮：可输入时解除禁用，可作为框架就绪信号
-      sendButtonSelectors: ["button[aria-label='发送消息']"]
+      sendButtonSelectors: ["button[aria-label='发送消息']"],
     };
   }
   if (/wenxin\.baidu\.com/i.test(src)) {
@@ -310,6 +454,7 @@ const containerRef = ref<HTMLDivElement>();
 const resizing = ref(false);
 /** 正在拖拽的分隔条所属站点 id */
 const activeDragId = ref("");
+
 /** 结束拖拽的回调（组件卸载时兜底清理） */
 let stopResize: (() => void) | null = null;
 
@@ -695,20 +840,70 @@ async function onEnter(e?: KeyboardEvent) {
 
   &__filter {
     display: flex;
+    flex: 1;
+    min-width: 0;
     align-items: center;
     gap: 8px;
+    margin-left: 15px;
   }
-
-  &__label {
-    font-size: 12px;
-    color: var(--el-text-color-secondary);
+  &__select {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-left: 15px;
+  }
+  .el-icon {
+    cursor: pointer;
   }
 
   &__sites {
     display: flex;
-    flex-wrap: wrap;
+    /* 占满标签与下拉框之间的剩余宽度：按钮多时横向滚动，少时也不会把下拉框拉到中间 */
+    flex: 1;
+    flex-wrap: nowrap;
     align-items: center;
-    justify-content: flex-end;
+    justify-content: flex-start;
+    min-width: 0;
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding-bottom: 2px;
+
+    &::-webkit-scrollbar {
+      height: 4px;
+    }
+
+    &::-webkit-scrollbar-thumb {
+      background: var(--el-border-color);
+      border-radius: 2px;
+    }
+
+    /**
+     * 站点按钮 hover 不做色块填充，只用投影 / 描边做轻反馈：
+     * 显示态保持主色实心，隐藏态（is-plain）保持原有浅底，避免 hover 时整块变色。
+     */
+    :deep(.el-button) {
+      transition:
+        box-shadow 0.2s,
+        border-color 0.2s;
+
+      &:hover,
+      &:focus-visible {
+        box-shadow: 0 2px 8px rgba(64, 158, 255, 0.32);
+      }
+    }
+
+    :deep(.el-button--primary:not(.is-plain)) {
+      --el-button-hover-bg-color: var(--el-color-primary);
+      --el-button-hover-border-color: var(--el-color-primary);
+      --el-button-hover-text-color: var(--el-color-white);
+    }
+
+    :deep(.el-button.is-plain) {
+      /* 隐藏态按钮：hover 底色与常态保持一致（--el-color-primary-light-9），不额外填充 */
+      --el-button-hover-bg-color: var(--el-color-primary-light-9);
+      --el-button-hover-border-color: var(--el-color-primary);
+      --el-button-hover-text-color: var(--el-color-primary);
+    }
   }
 }
 
@@ -731,7 +926,6 @@ async function onEnter(e?: KeyboardEvent) {
   flex-direction: column;
   box-sizing: border-box;
   min-width: 0;
-  transition: width 0.2s ease;
 
   /**
    * 有分隔条的栏在右侧留出 10px 纯 DOM 拖拽带。
@@ -747,9 +941,13 @@ async function onEnter(e?: KeyboardEvent) {
     }
   }
 
-  /** 隐藏态：宽度置 0 但保留渲染（不销毁 webview），恢复显示时状态不丢失 */
+  /**
+   * 隐藏态直接用 display: none：只做宽度 0 时，每个隐藏栏仍会参与伸缩布局计算，
+   * 预置了几十个站点后，拖拽每帧都要重算这些不可见的子项。
+   * 不能用 v-if 代替：卸载组件会销毁原生 webview，登录态就丢了。
+   */
   &.is-hidden {
-    overflow: hidden;
+    display: none;
   }
 
   :deep(.el-dropdown) {
@@ -827,6 +1025,7 @@ async function onEnter(e?: KeyboardEvent) {
   cursor: col-resize;
 }
 
+/** 公共输入框与寄主布局共用底色，向上投影做层次 */
 .composer {
   flex-shrink: 0;
   padding: 12px 16px 14px;
