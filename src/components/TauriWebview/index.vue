@@ -219,6 +219,15 @@ async function exec(code: string): Promise<void> {
   await invoke("ai_webview_eval", { label: wv.label, script: code });
 }
 
+/** 清除当前页面缓存（cookie / session / localStorage 等）并刷新页面 */
+async function clearCache(): Promise<void> {
+  const wv = webview;
+  if (!wv) {
+    throw new Error("webview 尚未创建");
+  }
+  await invoke("ai_webview_clear_cache", { label: wv.label });
+}
+
 /** 把焦点交给子 webview 内的页面 */
 async function focus() {
   try {
@@ -268,7 +277,7 @@ onBeforeUnmount(() => {
   destroy();
 });
 
-defineExpose({ exec, guestReady, focus });
+defineExpose({ exec, guestReady, focus, clearCache });
 </script>
 
 <style scoped>

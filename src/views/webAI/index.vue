@@ -38,6 +38,9 @@
             <div class="ai-pane__header" title="右键可编辑标题和地址">
               <span class="ai-pane__dot" :style="{ background: item.color }"></span>
               <span class="ai-pane__title">{{ item.title }}</span>
+              <el-icon class="ai-pane__clear" title="清除当前页面缓存（cookie / session / localStorage 等）" @click.stop="clearPaneCache(item)">
+                <DeleteFilled />
+              </el-icon>
             </div>
             <template #dropdown>
               <el-dropdown-menu>
@@ -122,6 +125,8 @@ interface WebviewExpose {
   guestReady: boolean;
   /** 聚焦 guest 页面内容 */
   focus: () => Promise<void>;
+  /** 清除当前页面缓存（cookie / session / localStorage 等）并刷新页面 */
+  clearCache: () => Promise<void>;
 }
 
 /** 站点记录：支持新增/编辑/显隐，并持久化到 localStorage */
@@ -786,6 +791,22 @@ function buildFillAndSendScript(config: SiteFillConfig, text: string): string {
 `;
 }
 
+/** 清除单个栏位当前页面的缓存（cookie / session / localStorage 等）并刷新 */
+async function clearPaneCache(site: SiteRecord) {
+  const comp = webviewRefs.value[site.id];
+  if (!comp?.clearCache) {
+    message.warning(`${site.title}：页面尚未加载，无法清除缓存`);
+    return;
+  }
+  try {
+    await comp.clearCache();
+    message.success(`${site.title}：已清除缓存并刷新页面`);
+  } catch (err) {
+    console.error(`[webAI] ${site.title}：清除缓存失败`, err);
+    message.error(`${site.title}：清除缓存失败`);
+  }
+}
+
 async function fillAndSend(site: SiteRecord, text: string) {
   const comp = webviewRefs.value[site.id];
   if (!comp?.exec) {
@@ -981,6 +1002,19 @@ async function onEnter(e?: KeyboardEvent) {
     color: var(--el-text-color-primary);
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  &__clear {
+    flex: none;
+    margin-left: auto;
+    font-size: 14px;
+    color: var(--el-text-color-secondary);
+    cursor: pointer;
+    transition: color 0.2s;
+
+    &:hover {
+      color: var(--el-color-danger);
+    }
   }
 }
 
